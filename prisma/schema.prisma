@@ -18,20 +18,21 @@ model User {
   updatedAt    DateTime @updatedAt
 
   // Teacher specific
-  teacherStatus    String?       @default("PENDING") // "PENDING", "APPROVED", "REVOKED"
-  dailyAwardLimit  Int?          @default(50)
-  approvedById     String?
-  approvedBy       User?         @relation("TeacherApproval", fields: [approvedById], references: [id])
-  approvedTeachers User[]        @relation("TeacherApproval")
-  approvedAt       DateTime?
-  approvalReason   String?
-  taughtClasses    Classroom[]   @relation("TeacherClasses")
-  givenAwards      PointLedger[] @relation("AwardedByTeacher")
+  teacherStatus      String?             @default("PENDING") // "PENDING", "APPROVED", "REVOKED"
+  dailyAwardLimit    Int?                @default(50)
+  approvedById       String?
+  approvedBy         User?               @relation("TeacherApproval", fields: [approvedById], references: [id])
+  approvedTeachers   User[]              @relation("TeacherApproval")
+  approvedAt         DateTime?
+  approvalReason     String?
+  taughtClasses      Classroom[]         @relation("TeacherClasses")
+  givenAwards        PointLedger[]       @relation("AwardedByTeacher")
   monthlyAllocations MonthlyAllocation[] @relation("TeacherMonthlyAllocations")
-  createdPolicies  PointPolicy[] @relation("PolicyCreatedBy")
-  createdActivities Activity[]   @relation("ActivityCreatedBy")
-  studentDisputes  Dispute[]     @relation("StudentDisputes")
-  resolvedDisputes Dispute[]     @relation("ResolvedDisputes")
+  createdPolicies    PointPolicy[]       @relation("PolicyCreatedBy")
+  createdActivities  Activity[]          @relation("ActivityCreatedBy")
+  studentDisputes    Dispute[]           @relation("StudentDisputes")
+  resolvedDisputes   Dispute[]           @relation("ResolvedDisputes")
+  stockMovements     StockMovement[]     @relation("StockMovementActor")
 
   // Student specific
   classroomId          String?
@@ -47,52 +48,55 @@ model User {
 }
 
 model Classroom {
-  id        String   @id @default(cuid())
-  name      String   @unique
-  teacherId String?
-  teacher   User?    @relation("TeacherClasses", fields: [teacherId], references: [id])
-  students  User[]   @relation("ClassroomStudents")
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id         String     @id @default(cuid())
+  name       String     @unique
+  teacherId  String?
+  teacher    User?      @relation("TeacherClasses", fields: [teacherId], references: [id])
+  students   User[]     @relation("ClassroomStudents")
+  activities Activity[] @relation("ClassroomActivities")
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
 
   @@index([teacherId])
 }
 
 model Reward {
-  id          String       @id @default(cuid())
-  name        String
-  emoji       String
-  pointCost   Int
-  stock       Int
-  active      Boolean      @default(true)
-  redemptions Redemption[]
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id             String          @id @default(cuid())
+  name           String
+  emoji          String
+  pointCost      Int
+  stock          Int // Available stock; active reservations are already deducted
+  active         Boolean         @default(true)
+  redemptions    Redemption[]
+  stockMovements StockMovement[]
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
 
   @@index([active])
 }
 
 model Redemption {
-  id            String        @id @default(cuid())
-  studentId     String
-  student       User          @relation("StudentRedemptions", fields: [studentId], references: [id])
-  rewardId      String
-  reward        Reward        @relation(fields: [rewardId], references: [id])
-  pointCost     Int
-  status        String        @default("REQUESTED") // "REQUESTED", "READY", "COLLECTED", "CANCELLED", "EXPIRED"
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
-  expiresAt     DateTime?
-  readyAt       DateTime?
-  collectedById String?
-  collectedBy   User?         @relation("CollectedByStaff", fields: [collectedById], references: [id])
-  collectedAt   DateTime?
-  cancelledAt   DateTime?
+  id              String        @id @default(cuid())
+  studentId       String
+  student         User          @relation("StudentRedemptions", fields: [studentId], references: [id])
+  rewardId        String
+  reward          Reward        @relation(fields: [rewardId], references: [id])
+  pointCost       Int // Total charged points (unit cost snapshot x quantity)
+  quantity        Int           @default(1)
+  status          String        @default("REQUESTED") // "REQUESTED", "READY", "COLLECTED", "CANCELLED", "EXPIRED"
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  expiresAt       DateTime?
+  readyAt         DateTime?
+  collectedById   String?
+  collectedBy     User?         @relation("CollectedByStaff", fields: [collectedById], references: [id])
+  collectedAt     DateTime?
+  cancelledAt     DateTime?
   policyVersionId String?
-  policy        PointPolicy? @relation(fields: [policyVersionId], references: [id])
-  activityId    String?
-  activity      Activity?    @relation(fields: [activityId], references: [id])
-  ledgerEntries PointLedger[]
+  policy          PointPolicy?  @relation(fields: [policyVersionId], references: [id])
+  activityId      String?
+  activity        Activity?     @relation(fields: [activityId], references: [id])
+  ledgerEntries   PointLedger[]
 
   @@index([studentId])
   @@index([rewardId])
@@ -101,24 +105,30 @@ model Redemption {
 }
 
 model PointLedger {
-  id           String      @id @default(cuid())
-  studentId    String
-  student      User        @relation("StudentLedger", fields: [studentId], references: [id])
-  amount       Int // Positive for award/refund, negative for redemption
-  type         String // "AWARD", "REDEMPTION", "REFUND"
-  category     String? // "PARTICIPATION", "HOMEWORK", "KINDNESS", "IMPROVEMENT"
-  note         String?
-  awardedById  String?
-  awardedBy    User?       @relation("AwardedByTeacher", fields: [awardedById], references: [id])
+  id              String       @id @default(cuid())
+  studentId       String
+  student         User         @relation("StudentLedger", fields: [studentId], references: [id])
+  amount          Int // Positive for award/refund, negative for redemption/reversal
+  type            String // "AWARD", "REDEMPTION", "REFUND", "REVERSAL"
+  category        String? // "COMPLETION", "PARTICIPATION", "IMPROVEMENT"
+  note            String?
+  // Unique for AWARD rows: one award per student per activity (BR-08).
+  awardKey        String?      @unique
+  awardedById     String?
+  awardedBy       User?        @relation("AwardedByTeacher", fields: [awardedById], references: [id])
   // Multiple ledger rows can reference one redemption: the original debit and
   // at most one refund (enforced by the redemption state machine).
-  redemptionId String?
-  redemption   Redemption? @relation(fields: [redemptionId], references: [id])
+  redemptionId    String?
+  redemption      Redemption?  @relation(fields: [redemptionId], references: [id])
   policyVersionId String?
-  policy        PointPolicy? @relation(fields: [policyVersionId], references: [id])
-  activityId    String?
-  activity      Activity?    @relation(fields: [activityId], references: [id])
-  createdAt    DateTime    @default(now())
+  policy          PointPolicy? @relation(fields: [policyVersionId], references: [id])
+  activityId      String?
+  activity        Activity?    @relation(fields: [activityId], references: [id])
+  // A correction is a linked negative entry; the original award is never edited.
+  reversalOfId    String?      @unique
+  reversalOf      PointLedger? @relation("AwardReversal", fields: [reversalOfId], references: [id])
+  reversedBy      PointLedger? @relation("AwardReversal")
+  createdAt       DateTime     @default(now())
 
   @@index([studentId])
   @@index([awardedById])
@@ -141,6 +151,7 @@ model AuditLog {
   @@index([entityType, entityId])
   @@index([createdAt])
 }
+
 model PointPolicy {
   id                    String        @id @default(cuid())
   version               Int           @unique
@@ -182,6 +193,8 @@ model Activity {
   category      String?
   createdById   String?
   createdBy     User?         @relation("ActivityCreatedBy", fields: [createdById], references: [id])
+  classroomId   String?
+  classroom     Classroom?    @relation("ClassroomActivities", fields: [classroomId], references: [id])
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
   ledgerEntries PointLedger[]
@@ -189,6 +202,21 @@ model Activity {
   disputes      Dispute[]
 
   @@index([createdById])
+  @@index([classroomId])
+}
+
+model StockMovement {
+  id        String   @id @default(cuid())
+  rewardId  String
+  reward    Reward   @relation(fields: [rewardId], references: [id])
+  delta     Int
+  reason    String
+  actorId   String?
+  actor     User?    @relation("StockMovementActor", fields: [actorId], references: [id])
+  createdAt DateTime @default(now())
+
+  @@index([rewardId, createdAt])
+  @@index([actorId])
 }
 
 model Dispute {

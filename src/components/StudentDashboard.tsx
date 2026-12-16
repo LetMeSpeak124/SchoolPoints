@@ -2,7 +2,21 @@
 
 import { useState, useTransition } from 'react';
 import { redeemRewardAction, cancelMyRedemptionAction } from '@/app/actions/student';
-import { Award, CheckCircle2, Clock, Gift, History, Sparkles, AlertCircle, ShoppingBag } from 'lucide-react';
+import { createDisputeAction } from '@/app/actions/disputes';
+import { MAX_REDEMPTION_QUANTITY } from '@/lib/types';
+import {
+  Award,
+  CheckCircle2,
+  Clock,
+  Gift,
+  History,
+  Sparkles,
+  AlertCircle,
+  ShoppingBag,
+  MapPin,
+  Flag,
+  Scale,
+} from 'lucide-react';
 
 interface StudentDashboardProps {
   student: {
@@ -22,10 +36,12 @@ interface StudentDashboardProps {
     note: string | null;
     createdAt: string | Date;
     awardedBy?: { name: string } | null;
+    activity?: { id: string; title: string } | null;
   }>;
   redemptions: Array<{
     id: string;
     pointCost: number;
+    quantity: number;
     status: string;
     createdAt: string | Date;
     expiresAt?: string | Date | null;
@@ -41,6 +57,16 @@ interface StudentDashboardProps {
     pointCost: number;
     stock: number;
   }>;
+  disputes: Array<{
+    id: string;
+    targetType: string;
+    targetId: string;
+    reason: string;
+    status: string;
+    resolution: string | null;
+    createdAt: string | Date;
+  }>;
+  collectionLocation: string;
 }
 
 export function StudentDashboard({
@@ -49,9 +75,12 @@ export function StudentDashboard({
   ledger,
   redemptions,
   rewards,
+  disputes,
+  collectionLocation,
 }: StudentDashboardProps) {
   const [isPending, startTransition] = useTransition();
   const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [quantities, setQuantities] = useState<Record<string, number>>({});
 
   // Find next reward target: lowest cost reward that student cannot yet afford
   const sortedRewards = [...rewards]
@@ -66,14 +95,26 @@ export function StudentDashboard({
     pointsNeeded = nextTarget.pointCost - balance;
   }
 
-  const handleRedeem = (rewardId: string, rewardName: string) => {
+  const quantityFor = (rewardId: string, stock: number) => {
+    const requested = quantities[rewardId] ?? 1;
+    return Math.min(Math.max(1, requested), stock, MAX_REDEMPTION_QUANTITY);
+  };
+
+  const handleRedeem = (rewardId: string, rewardName: string, pointCost: number, stock: number) => {
     setFeedback(null);
+    const quantity = quantityFor(rewardId, stock);
+
     startTransition(async () => {
-      const res = await redeemRewardAction(rewardId);
+      // The quoted cost is sent with the request so the server can reject a
+      // stale price instead of silently charging the new one (BR-11).
+      const res = await redeemRewardAction(rewardId, quantity, pointCost);
       if (res?.error) {
         setFeedback({ message: res.error, type: 'error' });
       } else {
-        setFeedback({ message: `Successfully redeemed ${rewardName}! Check your redemptions below.`, type: 'success' });
+        setFeedback({
+          message: `Requested ${quantity} x ${rewardName} for ${pointCost * quantity} points. Show the request reference at the collection point.`,
+          type: 'success',
+        });
       }
     });
   };
@@ -87,6 +128,31 @@ export function StudentDashboard({
       } else {
         setFeedback({
           message: `Cancelled ${rewardName}. Your points and the reserved stock were restored.`,
+          type: 'success',
+        });
+      }
+    });
+  };
+
+  const handleDispute = (targetType: 'AWARD' | 'REDEMPTION', targetId: string) => {
+    setFeedback(null);
+    const reason = window.prompt(
+      'Describe the issue for the administrator (at least 5 characters):'
+    );
+    if (!reason) return;
+
+    const formData = new FormData();
+    formData.append('targetType', targetType);
+    formData.append('targetId', targetId);
+    formData.append('reason', reason);
+
+    startTransition(async () => {
+      const res = await createDisputeAction(formData);
+      if (res?.error) {
+        setFeedback({ message: res.error, type: 'error' });
+      } else {
+        setFeedback({
+          message: 'Dispute submitted. An administrator will review it.',
           type: 'success',
         });
       }
@@ -144,7 +210,8 @@ export function StudentDashboard({
               Hello, {student.name}!
             </h2>
             <p className="text-indigo-100 text-sm mt-1 max-w-md">
-              Keep up the great work in class! Earn points from your teachers for homework, kindness, and participation.
+              Keep up the great work in class! Earn points from your teachers for completed
+              activities, participation, and personal improvement.
             </p>
           </div>
 
@@ -229,14 +296,17 @@ export function StudentDashboard({
               School Supplies Catalog
             </h3>
             <p className="text-xs text-slate-500">
-              Redeem your hard-earned points for awesome rewards!
+              Redeem your hard-earned points for school supplies. Requests are reserved for{' '}
+              <strong>72 hours</strong>; uncollected requests expire and are refunded automatically.
             </p>
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {rewards.map((reward) => {
-            const canAfford = balance >= reward.pointCost;
+            const quantity = quantityFor(reward.id, reward.stock);
+            const totalCost = reward.pointCost * quantity;
+            const canAfford = balance >= totalCost;
             const inStock = reward.stock > 0;
             const isRedeemable = canAfford && inStock && !isPending;
 
@@ -276,27 +346,62 @@ export function StudentDashboard({
                     <span className="text-lg font-black text-indigo-600">
                       {reward.pointCost}
                     </span>
-                    <span className="text-xs text-slate-500 font-semibold">points</span>
+                    <span className="text-xs text-slate-500 font-semibold">points each</span>
                   </div>
                 </div>
 
+                {/* Quantity */}
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor={`quantity-${reward.id}`}
+                    className="text-[11px] font-semibold text-slate-500"
+                  >
+                    Quantity
+                  </label>
+                  <input
+                    id={`quantity-${reward.id}`}
+                    type="number"
+                    min={1}
+                    max={Math.min(reward.stock, MAX_REDEMPTION_QUANTITY)}
+                    value={quantity}
+                    onChange={(event) => {
+                      const parsed = parseInt(event.target.value, 10) || 1;
+                      setQuantities({
+                        ...quantities,
+                        [reward.id]: Math.min(
+                          Math.max(1, parsed),
+                          Math.max(1, Math.min(reward.stock, MAX_REDEMPTION_QUANTITY))
+                        ),
+                      });
+                    }}
+                    disabled={!inStock}
+                    className="w-16 text-xs px-2 py-1 border border-slate-200 rounded-lg font-mono text-right disabled:bg-slate-50"
+                  />
+                </div>
+
+                {quantity > 1 && (
+                  <p className="text-[10px] text-slate-500 mb-2 text-right">
+                    Total: <span className="font-mono font-bold">{totalCost}</span> pts
+                  </p>
+                )}
+
                 {/* Redeem Button */}
                 <button
-                  onClick={() => handleRedeem(reward.id, reward.name)}
+                  onClick={() => handleRedeem(reward.id, reward.name, reward.pointCost, reward.stock)}
                   disabled={!isRedeemable}
                   className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 ${
                     isRedeemable
                       ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm hover:shadow'
-                      : !inStock
-                      ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                      : 'bg-slate-100 text-slate-400 hover:bg-slate-200 cursor-not-allowed'
+                      : 'bg-slate-100 text-slate-400 cursor-not-allowed'
                   }`}
                 >
                   <ShoppingBag className="w-3.5 h-3.5" />
                   {!inStock
                     ? 'Out of Stock'
                     : !canAfford
-                    ? `Need ${reward.pointCost - balance} more pts`
+                    ? `Need ${totalCost - balance} more pts`
+                    : quantity > 1
+                    ? `Request ${quantity} for ${totalCost} pts`
                     : 'Redeem Now'}
                 </button>
               </div>
@@ -323,52 +428,90 @@ export function StudentDashboard({
               {redemptions.map((redemption) => (
                 <div
                   key={redemption.id}
-                  className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-100 hover:bg-slate-50 transition"
+                  className="p-3.5 rounded-xl border border-slate-100 hover:bg-slate-50 transition"
                 >
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl">{redemption.reward.emoji}</span>
-                    <div>
-                      <p className="text-sm font-bold text-slate-800">
-                        {redemption.reward.name}
-                      </p>
-                      <p className="text-xs text-slate-400">
-                        {new Date(redemption.createdAt).toLocaleDateString(undefined, {
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <span className="text-2xl">{redemption.reward.emoji}</span>
+                      <div>
+                        <p className="text-sm font-bold text-slate-800">
+                          {redemption.reward.name}
+                          {redemption.quantity > 1 && (
+                            <span className="ml-1.5 text-xs font-semibold text-slate-500">
+                              × {redemption.quantity}
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-xs text-slate-400">
+                          {new Date(redemption.createdAt).toLocaleDateString(undefined, {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}{' '}
+                          • -{redemption.pointCost} pts
+                        </p>
+                        <p className="text-[10px] text-slate-400 mt-0.5 font-mono break-all">
+                          Ref: {redemption.id}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1.5">
+                      {getStatusBadge(redemption.status)}
+                      <div className="flex items-center gap-1.5">
+                        {(redemption.status === 'REQUESTED' || redemption.status === 'READY') && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCancelRedemption(redemption.id, redemption.reward.name)
+                            }
+                            disabled={isPending}
+                            className="text-[10px] font-bold text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2 py-0.5 rounded transition"
+                          >
+                            Cancel &amp; refund
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDispute('REDEMPTION', redemption.id)}
+                          disabled={isPending}
+                          className="text-[10px] font-bold text-slate-500 hover:text-slate-800 hover:bg-slate-100 px-2 py-0.5 rounded transition inline-flex items-center gap-1"
+                        >
+                          <Flag className="w-3 h-3" /> Report
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {(redemption.status === 'REQUESTED' || redemption.status === 'READY') && (
+                    <div className="mt-2 flex items-start gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                      <MapPin className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                      {redemption.status === 'READY' ? (
+                        <span>
+                          Ready for pickup at <strong>{collectionLocation}</strong>. Show this
+                          request reference and your school ID.
+                        </span>
+                      ) : (
+                        <span>
+                          Pickup location: <strong>{collectionLocation}</strong>. You will see a
+                          Ready status here once an administrator prepares your item.
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {redemption.expiresAt &&
+                    (redemption.status === 'REQUESTED' || redemption.status === 'READY') && (
+                      <p className="text-[10px] text-amber-700 mt-1.5">
+                        Collect by{' '}
+                        {new Date(redemption.expiresAt).toLocaleDateString(undefined, {
                           month: 'short',
                           day: 'numeric',
                           hour: '2-digit',
                           minute: '2-digit',
-                        })}{' '}
-                        • -{redemption.pointCost} pts
+                        })}
                       </p>
-                      {redemption.expiresAt &&
-                        (redemption.status === 'REQUESTED' || redemption.status === 'READY') && (
-                          <p className="text-[10px] text-amber-700 mt-0.5">
-                            Collect by{' '}
-                            {new Date(redemption.expiresAt).toLocaleDateString(undefined, {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </p>
-                        )}
-                    </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-1.5">
-                    {getStatusBadge(redemption.status)}
-                    {(redemption.status === 'REQUESTED' || redemption.status === 'READY') && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleCancelRedemption(redemption.id, redemption.reward.name)
-                        }
-                        disabled={isPending}
-                        className="text-[10px] font-bold text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2 py-0.5 rounded transition"
-                      >
-                        Cancel &amp; refund
-                      </button>
                     )}
-                  </div>
                 </div>
               ))}
             </div>
@@ -403,6 +546,8 @@ export function StudentDashboard({
                               ? 'bg-emerald-100 text-emerald-800'
                               : entry.type === 'REFUND'
                               ? 'bg-blue-100 text-blue-800'
+                              : entry.type === 'REVERSAL'
+                              ? 'bg-rose-100 text-rose-800'
                               : 'bg-amber-100 text-amber-800'
                           }`}
                         >
@@ -419,6 +564,11 @@ export function StudentDashboard({
                           &quot;{entry.note}&quot;
                         </p>
                       )}
+                      {entry.activity?.title && (
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          Activity: {entry.activity.title}
+                        </p>
+                      )}
                       <p className="text-[11px] text-slate-400 mt-0.5">
                         {new Date(entry.createdAt).toLocaleDateString(undefined, {
                           month: 'short',
@@ -430,12 +580,25 @@ export function StudentDashboard({
                       </p>
                     </div>
 
-                    <div
-                      className={`text-base font-extrabold font-mono ${
-                        isPositive ? 'text-emerald-600' : 'text-slate-500'
-                      }`}
-                    >
-                      {isPositive ? `+${entry.amount}` : entry.amount}
+                    <div className="flex items-center gap-2">
+                      <div
+                        className={`text-base font-extrabold font-mono ${
+                          isPositive ? 'text-emerald-600' : 'text-slate-500'
+                        }`}
+                      >
+                        {isPositive ? `+${entry.amount}` : entry.amount}
+                      </div>
+                      {entry.type === 'AWARD' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDispute('AWARD', entry.id)}
+                          disabled={isPending}
+                          title="Report an issue with this award"
+                          className="text-slate-400 hover:text-rose-600 p-1 rounded transition"
+                        >
+                          <Flag className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -443,6 +606,72 @@ export function StudentDashboard({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Disputes */}
+      <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm">
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <Scale className="w-5 h-5 text-indigo-600" />
+              My Reports ({disputes.length})
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              Reports about awards or redemptions are reviewed by an administrator.
+            </p>
+          </div>
+        </div>
+
+        {disputes.length === 0 ? (
+          <p className="text-sm text-slate-400 italic py-4 text-center">
+            You have not reported any issues.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {disputes.map((dispute) => (
+              <div
+                key={dispute.id}
+                className="p-3 rounded-xl border border-slate-100 text-xs flex items-start justify-between gap-3"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-semibold text-[11px]">
+                      {dispute.targetType}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400 break-all">
+                      {dispute.targetId}
+                    </span>
+                  </div>
+                  <p className="text-slate-600 mt-1">{dispute.reason}</p>
+                  {dispute.resolution && (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Resolution: {dispute.resolution}
+                    </p>
+                  )}
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    {new Date(dispute.createdAt).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex px-2.5 py-1 rounded-full text-[10px] font-bold border flex-shrink-0 ${
+                    dispute.status === 'OPEN'
+                      ? 'bg-amber-100 text-amber-800 border-amber-200'
+                      : dispute.status === 'RESOLVED'
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                      : 'bg-slate-200 text-slate-600 border-slate-300'
+                  }`}
+                >
+                  {dispute.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

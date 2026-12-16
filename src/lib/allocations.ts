@@ -26,8 +26,24 @@ export async function allocateMonthlyPoints(
   period: string,
   allocatedPoints: number
 ) {
+  if (!/^\d{4}-\d{2}$/.test(period)) {
+    throw new Error('INVALID_PERIOD: Allocation period must use YYYY-MM');
+  }
+
   if (!Number.isInteger(allocatedPoints) || allocatedPoints < 0) {
     throw new Error('INVALID_ALLOCATION: Allocated points must be a non-negative integer');
+  }
+
+  const existing = await tx.monthlyAllocation.findUnique({
+    where: { teacherId_period: { teacherId, period } },
+  });
+
+  // BR-07: issued points are gross, so an allocation cannot be lowered below
+  // what the teacher has already awarded in that month.
+  if (existing && allocatedPoints < existing.usedPoints) {
+    throw new Error(
+      `ALLOCATION_BELOW_USED: ${existing.usedPoints} points were already issued in ${period}; the allocation cannot be lower than that`
+    );
   }
 
   return tx.monthlyAllocation.upsert({
@@ -50,13 +66,21 @@ export async function consumeMonthlyAllocation(
   period: string,
   amount: number
 ) {
+  if (!Number.isInteger(amount) || amount <= 0) {
+    throw new Error('INVALID_AMOUNT: Award amount must be a positive integer');
+  }
+
   const allocation = await tx.monthlyAllocation.findUnique({
     where: { teacherId_period: { teacherId, period } },
   });
 
-  // Monthly allocations are opt-in. Teachers without an allocation keep using
-  // their configured daily limit until an administrator allocates a budget.
-  if (!allocation) return null;
+  // BR-06: no allocation means no awards. There is no automatic carry-forward
+  // and no fallback to the per-teacher daily safety limit.
+  if (!allocation) {
+    throw new Error(
+      `MONTHLY_ALLOCATION_REQUIRED: No points were allocated for ${period}. Ask an administrator to set a monthly allocation.`
+    );
+  }
 
   if (allocation.usedPoints + amount > allocation.allocatedPoints) {
     throw new Error(

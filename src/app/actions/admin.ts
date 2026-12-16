@@ -4,15 +4,17 @@ import { revalidatePath } from 'next/cache';
 import { prisma } from '@/lib/prisma';
 import { requireRole } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
-import { updateRedemptionStatus } from '@/lib/services/points';
+import { reverseAward, updateRedemptionStatus } from '@/lib/services/points';
 import { RedemptionStatus, UserStatus } from '@/lib/types';
 
 export async function updateTeacherStatusAction(
   teacherId: string,
-  status: 'APPROVED' | 'REVOKED' | 'PENDING'
+  status: 'APPROVED' | 'REVOKED' | 'PENDING',
+  reason?: string
 ) {
   try {
-    const session = await requireRole(['ADMIN', 'TEACHER']);
+    // BR-01/FR-02: only administrators verify school staff and change approval.
+    const session = await requireRole(['ADMIN']);
 
     if (!['APPROVED', 'REVOKED', 'PENDING'].includes(status)) {
       return { error: 'Invalid teacher status' };
@@ -31,11 +33,12 @@ export async function updateTeacherStatusAction(
           approvedById: status === 'PENDING' ? null : session.userId,
           approvedAt: status === 'PENDING' ? null : new Date(),
           approvalReason:
-            status === 'REVOKED'
+            reason?.trim() ||
+            (status === 'REVOKED'
               ? 'Revoked by administrator'
               : status === 'PENDING'
                 ? 'Reset to pending by administrator'
-                : null,
+                : 'Approved by administrator'),
         },
       });
 
@@ -44,7 +47,11 @@ export async function updateTeacherStatusAction(
         action: 'TEACHER_STATUS_CHANGED',
         entityType: 'User',
         entityId: teacherId,
-        details: { previousStatus: teacher.teacherStatus, newStatus: status },
+        details: {
+          previousStatus: teacher.teacherStatus,
+          newStatus: status,
+          reason: reason?.trim() || null,
+        },
       });
     });
 
@@ -57,7 +64,7 @@ export async function updateTeacherStatusAction(
 
 export async function updateTeacherDailyLimitAction(teacherId: string, dailyAwardLimit: number) {
   try {
-    const session = await requireRole(['ADMIN', 'TEACHER']);
+    const session = await requireRole(['ADMIN']);
 
     if (!Number.isInteger(dailyAwardLimit) || dailyAwardLimit < 0) {
       return { error: 'Daily limit must be a non-negative integer' };
@@ -92,7 +99,7 @@ export async function updateTeacherDailyLimitAction(teacherId: string, dailyAwar
 
 export async function updateUserStatusAction(userId: string, status: UserStatus) {
   try {
-    const session = await requireRole(['ADMIN', 'TEACHER']);
+    const session = await requireRole(['ADMIN']);
 
     if (status !== 'ACTIVE' && status !== 'DISABLED') {
       return { error: 'Invalid account status' };
@@ -131,12 +138,15 @@ export async function updateUserStatusAction(userId: string, status: UserStatus)
 
 export async function createRewardAction(formData: FormData) {
   try {
+    // FR-09: teachers and administrators may receive supplies and manage the
+    // catalogue in this PoC. Approval and collection remain administrator-only.
     const session = await requireRole(['ADMIN', 'TEACHER']);
 
     const name = (formData.get('name') as string)?.trim();
     const emoji = (formData.get('emoji') as string)?.trim() || '??';
     const pointCost = parseInt(formData.get('pointCost') as string, 10);
     const stock = parseInt(formData.get('stock') as string, 10);
+    const reason = ((formData.get('reason') as string) || 'Initial received stock').trim();
 
     if (!name || name.length > 150) {
       return { error: 'Please provide a valid reward name (1-150 characters).' };
@@ -150,6 +160,9 @@ export async function createRewardAction(formData: FormData) {
     if (!Number.isInteger(stock) || stock < 0) {
       return { error: 'Stock must be a non-negative integer.' };
     }
+    if (reason.length < 3 || reason.length > 200) {
+      return { error: 'Provide a stock reason (3-200 characters).' };
+    }
 
     await prisma.$transaction(async (tx) => {
       const reward = await tx.reward.create({
@@ -158,7 +171,16 @@ export async function createRewardAction(formData: FormData) {
           emoji,
           pointCost,
           stock,
-          active: true,
+          active: stock > 0,
+        },
+      });
+
+      await tx.stockMovement.create({
+        data: {
+          rewardId: reward.id,
+          delta: stock,
+          reason,
+          actorId: session.userId,
         },
       });
 
@@ -167,7 +189,7 @@ export async function createRewardAction(formData: FormData) {
         action: 'REWARD_CREATED',
         entityType: 'Reward',
         entityId: reward.id,
-        details: { name, pointCost, stock },
+        details: { name, pointCost, stock, reason },
       });
     });
 
@@ -178,12 +200,17 @@ export async function createRewardAction(formData: FormData) {
   }
 }
 
-export async function updateRewardStockAction(rewardId: string, stock: number) {
+export async function updateRewardStockAction(rewardId: string, stock: number, reason: string) {
   try {
     const session = await requireRole(['ADMIN', 'TEACHER']);
 
     if (!Number.isInteger(stock) || stock < 0) {
-      return { error: 'Stock must be a non-negative integer' };
+      return { error: 'Stock must be a non-negative integer.' };
+    }
+
+    const trimmedReason = (reason || '').trim();
+    if (trimmedReason.length < 3 || trimmedReason.length > 200) {
+      return { error: 'Provide a reason for the stock adjustment (3-200 characters).' };
     }
 
     await prisma.$transaction(async (tx) => {
@@ -192,17 +219,35 @@ export async function updateRewardStockAction(rewardId: string, stock: number) {
         throw new Error('REWARD_NOT_FOUND: Invalid reward');
       }
 
+      const delta = stock - reward.stock;
+
       await tx.reward.update({
         where: { id: rewardId },
         data: { stock },
       });
+
+      if (delta !== 0) {
+        await tx.stockMovement.create({
+          data: {
+            rewardId,
+            delta,
+            reason: trimmedReason,
+            actorId: session.userId,
+          },
+        });
+      }
 
       await logAudit(tx, {
         actorId: session.userId,
         action: 'REWARD_STOCK_CHANGED',
         entityType: 'Reward',
         entityId: rewardId,
-        details: { previousStock: reward.stock, newStock: stock },
+        details: {
+          previousStock: reward.stock,
+          newStock: stock,
+          delta,
+          reason: trimmedReason,
+        },
       });
     });
 
@@ -221,6 +266,12 @@ export async function setRewardActiveAction(rewardId: string, active: boolean) {
       const reward = await tx.reward.findUnique({ where: { id: rewardId } });
       if (!reward) {
         throw new Error('REWARD_NOT_FOUND: Invalid reward');
+      }
+
+      // BR-10: only received supplies (stock on hand > 0) may be active in the
+      // catalogue. Removing an item is always allowed.
+      if (active && reward.stock <= 0) {
+        throw new Error('OUT_OF_STOCK: Receive stock for this supply before returning it to the catalogue');
       }
 
       await tx.reward.update({
@@ -246,17 +297,48 @@ export async function setRewardActiveAction(rewardId: string, active: boolean) {
 
 export async function updateRedemptionStatusAction(
   redemptionId: string,
-  status: RedemptionStatus
+  status: RedemptionStatus,
+  confirmation?: { reference: string; studentUsername: string }
 ) {
   try {
-    const session = await requireRole(['ADMIN', 'TEACHER']);
+    // BR-13/FR-12: only administrators may release or confirm collection.
+    const session = await requireRole(['ADMIN']);
 
     if (status !== 'READY' && status !== 'COLLECTED' && status !== 'CANCELLED') {
       return { error: 'Invalid redemption action' };
     }
 
+    if (status === 'COLLECTED') {
+      const redemption = await prisma.redemption.findUnique({
+        where: { id: redemptionId },
+        include: { student: { select: { username: true } } },
+      });
+
+      if (!redemption) {
+        return { error: 'Redemption not found' };
+      }
+
+      const reference = confirmation?.reference?.trim();
+      const username = confirmation?.studentUsername?.trim().toLowerCase();
+
+      if (!reference || reference !== redemption.id) {
+        return {
+          error:
+            'Collection reference does not match this request. Ask the student to show the request reference.',
+        };
+      }
+
+      if (!username || username !== redemption.student.username.toLowerCase()) {
+        return {
+          error:
+            'Student username does not match this request. Verify the student\'s school identity before releasing the item.',
+        };
+      }
+    }
+
     await updateRedemptionStatus(redemptionId, status, {
       actorId: session.userId,
+      actorRole: 'ADMIN',
       reason: `Administrator action: ${status}`,
     });
 
@@ -264,5 +346,27 @@ export async function updateRedemptionStatusAction(
     return { success: true };
   } catch (err: any) {
     return { error: err.message || 'Failed to update redemption status' };
+  }
+}
+
+export async function reverseAwardAction(awardId: string, reason: string) {
+  try {
+    const session = await requireRole(['ADMIN']);
+
+    if (!awardId) {
+      return { error: 'Missing award ID' };
+    }
+
+    await reverseAward({
+      awardId,
+      actorId: session.userId,
+      actorRole: 'ADMIN',
+      reason,
+    });
+
+    revalidatePath('/dashboard');
+    return { success: true };
+  } catch (err: any) {
+    return { error: err.message || 'Failed to reverse award' };
   }
 }

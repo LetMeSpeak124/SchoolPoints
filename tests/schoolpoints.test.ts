@@ -7,7 +7,9 @@ import {
   cancelRedemption,
   updateRedemptionStatus,
   expireOverdueRedemptions,
+  reverseAward,
 } from '../src/lib/services/points';
+import { getManilaPeriod } from '../src/lib/allocations';
 
 describe('SchoolPoints business logic and security rules', () => {
   let admin: any;
@@ -28,6 +30,16 @@ describe('SchoolPoints business logic and security rules', () => {
   let cancelReward: any;
   let expiryReward: any;
   let concurrentReward: any;
+  let bulkReward: any;
+  let priceReward: any;
+  let reversalReward: any;
+  let activityA1: any;
+  let activityA2: any;
+  let activityA3: any;
+  let activityA4: any;
+  let activityA5: any;
+  let activityA6: any;
+  let activityB1: any;
 
   async function createStudent(username: string, name: string, classroomId: string) {
     return prisma.user.create({
@@ -42,13 +54,29 @@ describe('SchoolPoints business logic and security rules', () => {
     });
   }
 
+  async function createTeacher(username: string, name: string, approved = true) {
+    return prisma.user.create({
+      data: {
+        username,
+        passwordHash: 'not-used-in-service-tests',
+        name,
+        role: 'TEACHER',
+        status: 'ACTIVE',
+        teacherStatus: approved ? 'APPROVED' : 'PENDING',
+        dailyAwardLimit: 60,
+        approvedById: approved ? admin.id : null,
+        approvedAt: approved ? new Date() : null,
+      },
+    });
+  }
+
   async function grantPoints(studentId: string, amount: number) {
     return prisma.pointLedger.create({
       data: {
         studentId,
         amount,
         type: 'AWARD',
-        category: 'HOMEWORK',
+        category: 'COMPLETION',
         note: 'Test fixture grant',
         awardedById: teacher.id,
         // Use yesterday so the fixture does not consume today's student cap.
@@ -63,6 +91,7 @@ describe('SchoolPoints business logic and security rules', () => {
     await prisma.idempotencyKey.deleteMany();
     await prisma.job.deleteMany();
     await prisma.rateLimitBucket.deleteMany();
+    await prisma.stockMovement.deleteMany();
     await prisma.pointLedger.deleteMany();
     await prisma.redemption.deleteMany();
     await prisma.reward.deleteMany();
@@ -82,45 +111,21 @@ describe('SchoolPoints business logic and security rules', () => {
       },
     });
 
-    teacher = await prisma.user.create({
+    await prisma.pointPolicy.create({
       data: {
-        username: 'test_teacher_a',
-        passwordHash: 'not-used-in-service-tests',
-        name: 'Test Teacher A',
-        role: 'TEACHER',
-        status: 'ACTIVE',
-        teacherStatus: 'APPROVED',
-        dailyAwardLimit: 60,
-        approvedById: admin.id,
-        approvedAt: new Date(),
+        version: 1,
+        name: 'Test policy',
+        maxAwardPoints: 10,
+        studentDailyCap: 20,
+        collectionWindowHours: 72,
+        isActive: true,
+        createdById: admin.id,
       },
     });
 
-    pendingTeacher = await prisma.user.create({
-      data: {
-        username: 'test_teacher_pending',
-        passwordHash: 'not-used-in-service-tests',
-        name: 'Test Pending Teacher',
-        role: 'TEACHER',
-        status: 'ACTIVE',
-        teacherStatus: 'PENDING',
-        dailyAwardLimit: 50,
-      },
-    });
-
-    teacherB = await prisma.user.create({
-      data: {
-        username: 'test_teacher_b',
-        passwordHash: 'not-used-in-service-tests',
-        name: 'Test Teacher B',
-        role: 'TEACHER',
-        status: 'ACTIVE',
-        teacherStatus: 'APPROVED',
-        dailyAwardLimit: 60,
-        approvedById: admin.id,
-        approvedAt: new Date(),
-      },
-    });
+    teacher = await createTeacher('test_teacher_a', 'Test Teacher A');
+    pendingTeacher = await createTeacher('test_teacher_pending', 'Test Pending Teacher', false);
+    teacherB = await createTeacher('test_teacher_b', 'Test Teacher B');
 
     classA = await prisma.classroom.create({
       data: { name: 'Test Room A', teacherId: teacher.id },
@@ -140,6 +145,34 @@ describe('SchoolPoints business logic and security rules', () => {
     await grantPoints(concurrentA.id, 20);
     await grantPoints(concurrentB.id, 20);
 
+    await prisma.monthlyAllocation.create({
+      data: {
+        teacherId: teacher.id,
+        period: getManilaPeriod(),
+        allocatedPoints: 100,
+        usedPoints: 0,
+      },
+    });
+
+    const activityData = [
+      { title: 'Test Presentation', category: 'COMPLETION', classroomId: classA.id },
+      { title: 'Test Lab Cleanup', category: 'PARTICIPATION', classroomId: classA.id },
+      { title: 'Test Reading Growth', category: 'IMPROVEMENT', classroomId: classA.id },
+      { title: 'Test Discussion', category: 'PARTICIPATION', classroomId: classA.id },
+      { title: 'Test Reading Log', category: 'COMPLETION', classroomId: classA.id },
+      { title: 'Test Science Model', category: 'COMPLETION', classroomId: classA.id },
+      { title: 'Test Art Portfolio', category: 'COMPLETION', classroomId: classB.id },
+    ];
+
+    [activityA1, activityA2, activityA3, activityA4, activityA5, activityA6, activityB1] =
+      await Promise.all(
+        activityData.map((data) =>
+          prisma.activity.create({
+            data: { ...data, createdById: teacher.id },
+          })
+        )
+      );
+
     lastItem = await prisma.reward.create({
       data: { name: 'Test Last Item', emoji: '✏️', pointCost: 5, stock: 1 },
     });
@@ -158,6 +191,15 @@ describe('SchoolPoints business logic and security rules', () => {
     concurrentReward = await prisma.reward.create({
       data: { name: 'Test Concurrent Item', emoji: '🎒', pointCost: 5, stock: 1 },
     });
+    bulkReward = await prisma.reward.create({
+      data: { name: 'Test Bulk Item', emoji: '📚', pointCost: 3, stock: 5 },
+    });
+    priceReward = await prisma.reward.create({
+      data: { name: 'Test Price Item', emoji: '🏷️', pointCost: 5, stock: 3 },
+    });
+    reversalReward = await prisma.reward.create({
+      data: { name: 'Test Reversal Item', emoji: '🔄', pointCost: 5, stock: 5 },
+    });
   });
 
   afterAll(async () => {
@@ -172,6 +214,7 @@ describe('SchoolPoints business logic and security rules', () => {
     await prisma.idempotencyKey.deleteMany();
     await prisma.job.deleteMany();
     await prisma.rateLimitBucket.deleteMany();
+    await prisma.stockMovement.deleteMany();
     await prisma.pointLedger.deleteMany();
     await prisma.redemption.deleteMany();
     await prisma.reward.deleteMany();
@@ -189,7 +232,8 @@ describe('SchoolPoints business logic and security rules', () => {
         teacherId: pendingTeacher.id,
         studentId: alice.id,
         amount: 5,
-        category: 'HOMEWORK',
+        category: 'COMPLETION',
+        activityId: activityA1.id,
       })
     ).rejects.toThrow(/TEACHER_NOT_APPROVED/);
   });
@@ -201,6 +245,7 @@ describe('SchoolPoints business logic and security rules', () => {
         studentId: fiona.id,
         amount: 5,
         category: 'PARTICIPATION',
+        activityId: activityA1.id,
       })
     ).rejects.toThrow(/STUDENT_NOT_IN_TEACHER_CLASS/);
   });
@@ -251,7 +296,8 @@ describe('SchoolPoints business logic and security rules', () => {
         teacherId: teacher.id,
         studentId: charlie.id,
         amount: 5,
-        category: 'BONUS' as any,
+        category: 'HOMEWORK' as any,
+        activityId: activityA3.id,
       })
     ).rejects.toThrow(/INVALID_CATEGORY/);
   });
@@ -262,7 +308,8 @@ describe('SchoolPoints business logic and security rules', () => {
         teacherId: teacher.id,
         studentId: charlie.id,
         amount: 11,
-        category: 'HOMEWORK',
+        category: 'COMPLETION',
+        activityId: activityA3.id,
       })
     ).rejects.toThrow(/AWARD_LIMIT_EXCEEDED/);
   });
@@ -272,13 +319,15 @@ describe('SchoolPoints business logic and security rules', () => {
       teacherId: teacher.id,
       studentId: charlie.id,
       amount: 10,
-      category: 'HOMEWORK',
+      category: 'COMPLETION',
+      activityId: activityA3.id,
     });
     await awardPoints({
       teacherId: teacher.id,
       studentId: charlie.id,
       amount: 10,
       category: 'PARTICIPATION',
+      activityId: activityA4.id,
     });
 
     await expect(
@@ -287,6 +336,7 @@ describe('SchoolPoints business logic and security rules', () => {
         studentId: charlie.id,
         amount: 1,
         category: 'IMPROVEMENT',
+        activityId: activityA5.id,
       })
     ).rejects.toThrow(/STUDENT_DAILY_LIMIT_EXCEEDED/);
 
@@ -309,6 +359,7 @@ describe('SchoolPoints business logic and security rules', () => {
 
     const ready = await updateRedemptionStatus(redemption.id, 'READY', {
       actorId: admin.id,
+      actorRole: 'ADMIN',
     });
     expect(ready.status).toBe('READY');
     expect(ready.readyAt).toBeTruthy();
@@ -319,6 +370,7 @@ describe('SchoolPoints business logic and security rules', () => {
 
     const collected = await updateRedemptionStatus(redemption.id, 'COLLECTED', {
       actorId: admin.id,
+      actorRole: 'ADMIN',
     });
     expect(collected.status).toBe('COLLECTED');
     expect(collected.collectedById).toBe(admin.id);
@@ -376,7 +428,10 @@ describe('SchoolPoints business logic and security rules', () => {
     });
 
     await expect(
-      updateRedemptionStatus(redemption.id, 'COLLECTED', { actorId: admin.id })
+      updateRedemptionStatus(redemption.id, 'COLLECTED', {
+        actorId: admin.id,
+        actorRole: 'ADMIN',
+      })
     ).rejects.toThrow(/REDEMPTION_EXPIRED/);
 
     const expired = await prisma.redemption.findUnique({ where: { id: redemption.id } });
@@ -434,7 +489,7 @@ describe('SchoolPoints business logic and security rules', () => {
         studentId: spender.id,
         amount: 20,
         type: 'AWARD',
-        category: 'HOMEWORK',
+        category: 'COMPLETION',
         awardedById: teacher.id,
         createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
       },
@@ -460,5 +515,328 @@ describe('SchoolPoints business logic and security rules', () => {
       where: { studentId: spender.id },
     });
     expect(balance._sum.amount).toBe(0);
+  });
+
+  it('15. requires a recorded activity for every award', async () => {
+    await expect(
+      awardPoints({
+        teacherId: teacher.id,
+        studentId: alice.id,
+        amount: 5,
+        category: 'COMPLETION',
+        activityId: '',
+      })
+    ).rejects.toThrow(/ACTIVITY_REQUIRED/);
+  });
+
+  it('16. rejects an activity assigned to another class', async () => {
+    await expect(
+      awardPoints({
+        teacherId: teacher.id,
+        studentId: alice.id,
+        amount: 5,
+        category: 'COMPLETION',
+        activityId: activityB1.id,
+      })
+    ).rejects.toThrow(/ACTIVITY_NOT_IN_TEACHER_CLASS/);
+  });
+
+  it('17. blocks a second award to the same student for the same activity', async () => {
+    await awardPoints({
+      teacherId: teacher.id,
+      studentId: alice.id,
+      amount: 5,
+      category: 'PARTICIPATION',
+      activityId: activityA2.id,
+    });
+
+    await expect(
+      awardPoints({
+        teacherId: teacher.id,
+        studentId: alice.id,
+        amount: 2,
+        category: 'PARTICIPATION',
+        activityId: activityA2.id,
+      })
+    ).rejects.toThrow(/DUPLICATE_ACTIVITY_AWARD/);
+  });
+
+  it('18. refuses awards when no monthly allocation exists', async () => {
+    const noAllocTeacher = await createTeacher('test_teacher_no_alloc', 'No Allocation Teacher');
+    const noAllocClass = await prisma.classroom.create({
+      data: { name: 'Test Room No Allocation', teacherId: noAllocTeacher.id },
+    });
+    const noAllocStudent = await createStudent(
+      'test_no_alloc_student',
+      'No Allocation Student',
+      noAllocClass.id
+    );
+    const noAllocActivity = await prisma.activity.create({
+      data: {
+        title: 'No Allocation Activity',
+        category: 'COMPLETION',
+        classroomId: noAllocClass.id,
+        createdById: noAllocTeacher.id,
+      },
+    });
+
+    await expect(
+      awardPoints({
+        teacherId: noAllocTeacher.id,
+        studentId: noAllocStudent.id,
+        amount: 5,
+        category: 'COMPLETION',
+        activityId: noAllocActivity.id,
+      })
+    ).rejects.toThrow(/MONTHLY_ALLOCATION_REQUIRED/);
+  });
+
+  it('19. refuses awards above the remaining monthly allocation', async () => {
+    const lowAllocTeacher = await createTeacher('test_teacher_low_alloc', 'Low Allocation Teacher');
+    const lowAllocClass = await prisma.classroom.create({
+      data: { name: 'Test Room Low Allocation', teacherId: lowAllocTeacher.id },
+    });
+    const lowAllocStudent = await createStudent(
+      'test_low_alloc_student',
+      'Low Allocation Student',
+      lowAllocClass.id
+    );
+    const lowAllocActivity = await prisma.activity.create({
+      data: {
+        title: 'Low Allocation Activity',
+        category: 'COMPLETION',
+        classroomId: lowAllocClass.id,
+        createdById: lowAllocTeacher.id,
+      },
+    });
+
+    await prisma.monthlyAllocation.create({
+      data: {
+        teacherId: lowAllocTeacher.id,
+        period: getManilaPeriod(),
+        allocatedPoints: 5,
+        usedPoints: 0,
+      },
+    });
+
+    await expect(
+      awardPoints({
+        teacherId: lowAllocTeacher.id,
+        studentId: lowAllocStudent.id,
+        amount: 6,
+        category: 'COMPLETION',
+        activityId: lowAllocActivity.id,
+      })
+    ).rejects.toThrow(/MONTHLY_ALLOCATION_EXCEEDED/);
+  });
+
+  it('20. reserves stock and charges for the requested quantity', async () => {
+    const redemption = await redeemReward({
+      studentId: alice.id,
+      rewardId: bulkReward.id,
+      quantity: 2,
+      quotedCost: 3,
+    });
+
+    expect(redemption.quantity).toBe(2);
+    expect(redemption.pointCost).toBe(6);
+
+    const reward = await prisma.reward.findUnique({ where: { id: bulkReward.id } });
+    expect(reward!.stock).toBe(3);
+
+    const debit = await prisma.pointLedger.findFirst({
+      where: { redemptionId: redemption.id, type: 'REDEMPTION' },
+    });
+    expect(debit!.amount).toBe(-6);
+  });
+
+  it('21. rejects a stale quoted price before deducting points', async () => {
+    const before = await prisma.reward.findUnique({ where: { id: priceReward.id } });
+
+    await expect(
+      redeemReward({
+        studentId: alice.id,
+        rewardId: priceReward.id,
+        quantity: 1,
+        quotedCost: 4,
+      })
+    ).rejects.toThrow(/PRICE_CHANGED/);
+
+    const after = await prisma.reward.findUnique({ where: { id: priceReward.id } });
+    expect(after!.stock).toBe(before!.stock);
+  });
+
+  it('22. rejects quantities above the pilot maximum', async () => {
+    await expect(
+      redeemReward({
+        studentId: alice.id,
+        rewardId: bulkReward.id,
+        quantity: 11,
+      })
+    ).rejects.toThrow(/INVALID_QUANTITY/);
+  });
+
+  it('23. allows only administrators to release or collect a redemption', async () => {
+    const redemption = await redeemReward({
+      studentId: alice.id,
+      rewardId: priceReward.id,
+      quantity: 1,
+      quotedCost: 5,
+    });
+
+    await expect(
+      updateRedemptionStatus(redemption.id, 'READY', {
+        actorId: teacher.id,
+        actorRole: 'TEACHER',
+      })
+    ).rejects.toThrow(/FORBIDDEN_COLLECTION/);
+
+    const stillRequested = await prisma.redemption.findUnique({
+      where: { id: redemption.id },
+    });
+    expect(stillRequested!.status).toBe('REQUESTED');
+  });
+
+  it('24. posts a linked reversal and never restores monthly quota', async () => {
+    const before = await prisma.monthlyAllocation.findUnique({
+      where: {
+        teacherId_period: { teacherId: teacher.id, period: getManilaPeriod() },
+      },
+    });
+
+    const award = await awardPoints({
+      teacherId: teacher.id,
+      studentId: alice.id,
+      amount: 5,
+      category: 'IMPROVEMENT',
+      activityId: activityA6.id,
+    });
+
+    const reversal = await reverseAward({
+      awardId: award.id,
+      actorId: admin.id,
+      actorRole: 'ADMIN',
+      reason: 'Correcting an activity recording error',
+    });
+
+    expect(reversal.type).toBe('REVERSAL');
+    expect(reversal.amount).toBe(-5);
+    expect(reversal.reversalOfId).toBe(award.id);
+
+    const storedAward = await prisma.pointLedger.findUnique({
+      where: { id: award.id },
+      include: { reversedBy: true },
+    });
+    expect(storedAward!.amount).toBe(5);
+    expect(storedAward!.reversedBy!.id).toBe(reversal.id);
+
+    await expect(
+      reverseAward({
+        awardId: award.id,
+        actorId: admin.id,
+        actorRole: 'ADMIN',
+        reason: 'Attempting a duplicate reversal',
+      })
+    ).rejects.toThrow(/AWARD_ALREADY_REVERSED/);
+
+    const after = await prisma.monthlyAllocation.findUnique({
+      where: {
+        teacherId_period: { teacherId: teacher.id, period: getManilaPeriod() },
+      },
+    });
+    expect(after!.usedPoints).toBe(before!.usedPoints + 5);
+  });
+
+  it('25. forbids teachers from reversing awards', async () => {
+    const award = await prisma.pointLedger.findFirst({
+      where: { studentId: alice.id, type: 'AWARD', activityId: activityA2.id },
+    });
+
+    await expect(
+      reverseAward({
+        awardId: award!.id,
+        actorId: teacher.id,
+        actorRole: 'TEACHER',
+        reason: 'Teacher attempted a correction',
+      })
+    ).rejects.toThrow(/FORBIDDEN_REVERSAL/);
+  });
+
+  it('26. blocks a reversal without enough balance and opens a dispute', async () => {
+    const reversalStudent = await createStudent(
+      'test_reversal_student',
+      'Reversal Student',
+      classA.id
+    );
+
+    const award = await awardPoints({
+      teacherId: teacher.id,
+      studentId: reversalStudent.id,
+      amount: 5,
+      category: 'COMPLETION',
+      activityId: activityA1.id,
+    });
+
+    await redeemReward({
+      studentId: reversalStudent.id,
+      rewardId: reversalReward.id,
+    });
+
+    const balance = await prisma.pointLedger.aggregate({
+      _sum: { amount: true },
+      where: { studentId: reversalStudent.id },
+    });
+    expect(balance._sum.amount).toBe(0);
+
+    await expect(
+      reverseAward({
+        awardId: award.id,
+        actorId: admin.id,
+        actorRole: 'ADMIN',
+        reason: 'The student already spent the awarded points',
+      })
+    ).rejects.toThrow(/REVERSAL_BLOCKED/);
+
+    const dispute = await prisma.dispute.findFirst({
+      where: {
+        targetType: 'AWARD',
+        targetId: award.id,
+        status: 'OPEN',
+      },
+    });
+    expect(dispute).toBeTruthy();
+    expect(dispute!.reason).toMatch(/reversal blocked/i);
+
+    const reversals = await prisma.pointLedger.count({
+      where: { reversalOfId: award.id },
+    });
+    expect(reversals).toBe(0);
+  });
+
+  it('27. keeps posted ledger entries append-only at the database level', async () => {
+    const entry = await prisma.pointLedger.findFirst({ where: { type: 'AWARD' } });
+    expect(entry).toBeTruthy();
+
+    // Prisma surfaces SQLite trigger aborts (code 1811) as P2003, so the
+    // update is checked through the mapped error while the raw statements
+    // assert the exact database-level 'append-only' guard.
+    await expect(
+      prisma.pointLedger.update({ where: { id: entry!.id }, data: { amount: 999 } })
+    ).rejects.toThrow();
+
+    await expect(
+      prisma.$executeRawUnsafe('UPDATE "PointLedger" SET "amount" = 999 WHERE "id" = ?', entry!.id)
+    ).rejects.toThrow(/append-only/);
+
+    await expect(
+      prisma.pointLedger.delete({ where: { id: entry!.id } })
+    ).rejects.toThrow();
+
+    await expect(
+      prisma.$executeRawUnsafe('DELETE FROM "PointLedger" WHERE "id" = ?', entry!.id)
+    ).rejects.toThrow(/append-only/);
+
+    const unchanged = await prisma.pointLedger.findUnique({ where: { id: entry!.id } });
+    expect(unchanged?.amount).toBe(entry!.amount);
   });
 });

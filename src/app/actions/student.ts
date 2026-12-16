@@ -4,7 +4,11 @@ import { revalidatePath } from 'next/cache';
 import { requireRole } from '@/lib/auth';
 import { cancelRedemption, redeemReward } from '@/lib/services/points';
 
-export async function redeemRewardAction(rewardId: string) {
+export async function redeemRewardAction(
+  rewardId: string,
+  quantity = 1,
+  quotedCost?: number
+) {
   try {
     const session = await requireRole(['STUDENT']);
 
@@ -15,6 +19,8 @@ export async function redeemRewardAction(rewardId: string) {
     await redeemReward({
       studentId: session.userId,
       rewardId,
+      quantity,
+      quotedCost,
     });
 
     revalidatePath('/dashboard');

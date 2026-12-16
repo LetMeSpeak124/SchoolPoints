@@ -1,8 +1,14 @@
 import { redirect } from 'next/navigation';
 import { getSessionUser } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
-import { getStudentData, expireOverdueRedemptions, getManilaDayRange } from '@/lib/services/points';
+import {
+  getStudentData,
+  expireOverdueRedemptions,
+  getManilaDayRange,
+} from '@/lib/services/points';
+import { getManilaPeriod, getMonthlyAllocation } from '@/lib/allocations';
 import { isDemoModeEnabled } from '@/lib/demo';
+import { DEFAULT_COLLECTION_LOCATION } from '@/lib/types';
 import { Navbar } from '@/components/Navbar';
 import { AdminDashboard } from '@/components/AdminDashboard';
 import { TeacherDashboard } from '@/components/TeacherDashboard';
@@ -15,12 +21,14 @@ export default async function DashboardPage() {
   }
 
   const isDemoMode = isDemoModeEnabled();
+  const currentPeriod = getManilaPeriod();
+  const collectionLocation =
+    process.env.COLLECTION_LOCATION?.trim() || DEFAULT_COLLECTION_LOCATION;
 
   // Lazily expire overdue requests even if no external scheduler is configured.
   await expireOverdueRedemptions();
 
   if (session.role === 'ADMIN') {
-    // 1. Fetch Teachers
     const teachers = await prisma.user.findMany({
       where: { role: 'TEACHER' },
       include: {
@@ -36,7 +44,6 @@ export default async function DashboardPage() {
       orderBy: { createdAt: 'asc' },
     });
 
-    // 2. Fetch Rewards
     const rewards = await prisma.reward.findMany({
       include: {
         _count: { select: { redemptions: true } },
@@ -44,16 +51,15 @@ export default async function DashboardPage() {
       orderBy: { pointCost: 'asc' },
     });
 
-    // 3. Fetch Redemptions
     const redemptions = await prisma.redemption.findMany({
       include: {
         student: { select: { id: true, name: true, username: true } },
         reward: { select: { id: true, name: true, emoji: true } },
+        collectedBy: { select: { name: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
 
-    // 4. Fetch Students
     const students = await prisma.user.findMany({
       where: { role: 'STUDENT' },
       include: {
@@ -72,7 +78,32 @@ export default async function DashboardPage() {
       balance: student.ledgerEntries.reduce((total, entry) => total + entry.amount, 0),
     }));
 
-    // 5. Fetch Stats
+    const allocations = await prisma.monthlyAllocation.findMany({
+      where: { period: currentPeriod },
+    });
+
+    const disputes = await prisma.dispute.findMany({
+      include: {
+        student: { select: { name: true, username: true } },
+        activity: { select: { title: true } },
+        resolvedBy: { select: { name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+
+    const awards = await prisma.pointLedger.findMany({
+      where: { type: 'AWARD' },
+      include: {
+        student: { select: { name: true, username: true } },
+        awardedBy: { select: { name: true } },
+        activity: { select: { title: true } },
+        reversedBy: { select: { id: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+
     const totalPointsAwardedSum = await prisma.pointLedger.aggregate({
       _sum: { amount: true },
       where: { type: 'AWARD' },
@@ -97,6 +128,11 @@ export default async function DashboardPage() {
             rewards={rewards}
             redemptions={redemptions}
             stats={stats}
+            currentPeriod={currentPeriod}
+            allocations={allocations}
+            disputes={disputes}
+            awards={awards}
+            collectionLocation={collectionLocation}
           />
         </main>
       </div>
@@ -128,7 +164,6 @@ export default async function DashboardPage() {
       redirect('/login');
     }
 
-    // Format classes with computed balance for each student
     const formattedClasses = teacher.taughtClasses.map((cls) => ({
       id: cls.id,
       name: cls.name,
@@ -136,11 +171,11 @@ export default async function DashboardPage() {
         id: st.id,
         name: st.name,
         username: st.username,
+        classroomId: cls.id,
         balance: st.ledgerEntries.reduce((acc, curr) => acc + curr.amount, 0),
       })),
     }));
 
-    // Calculate points awarded today using the school-local Asia/Manila day.
     const { start: todayStart, end: todayEnd } = getManilaDayRange();
 
     const awardsToday = await prisma.pointLedger.aggregate({
@@ -154,7 +189,6 @@ export default async function DashboardPage() {
 
     const pointsAwardedToday = awardsToday._sum.amount ?? 0;
 
-    // Recent awards by this teacher
     const recentAwards = await prisma.pointLedger.findMany({
       where: {
         awardedById: teacher.id,
@@ -162,9 +196,27 @@ export default async function DashboardPage() {
       },
       include: {
         student: { select: { name: true } },
+        activity: { select: { title: true } },
       },
       orderBy: { createdAt: 'desc' },
       take: 10,
+    });
+
+    const allocation = await getMonthlyAllocation(teacher.id, currentPeriod);
+
+    const activities = await prisma.activity.findMany({
+      where: {
+        OR: [
+          { createdById: teacher.id },
+          { classroomId: { in: teacher.taughtClasses.map((classroom) => classroom.id) } },
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+
+    const rewards = await prisma.reward.findMany({
+      orderBy: { pointCost: 'asc' },
     });
 
     return (
@@ -182,6 +234,18 @@ export default async function DashboardPage() {
             classes={formattedClasses}
             pointsAwardedToday={pointsAwardedToday}
             recentAwards={recentAwards}
+            allocation={
+              allocation
+                ? {
+                    period: allocation.period,
+                    allocatedPoints: allocation.allocatedPoints,
+                    usedPoints: allocation.usedPoints,
+                  }
+                : null
+            }
+            currentPeriod={currentPeriod}
+            activities={activities}
+            rewards={rewards}
           />
         </main>
       </div>
@@ -205,6 +269,8 @@ export default async function DashboardPage() {
             ledger={data.ledger}
             redemptions={data.redemptions}
             rewards={data.rewards}
+            disputes={data.disputes}
+            collectionLocation={collectionLocation}
           />
         </main>
       </div>

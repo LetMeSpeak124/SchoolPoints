@@ -10,8 +10,10 @@ import {
   AwardCategory,
   COLLECTION_WINDOW_HOURS,
   MAX_AWARD_POINTS,
+  MAX_REDEMPTION_QUANTITY,
   REDEMPTION_TRANSITIONS,
   RedemptionStatus,
+  Role,
   STUDENT_DAILY_CAP,
 } from '../types';
 
@@ -50,6 +52,14 @@ function assertAwardCategory(category: string): asserts category is AwardCategor
   }
 }
 
+function assertQuantity(quantity: number) {
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_REDEMPTION_QUANTITY) {
+    throw new Error(
+      `INVALID_QUANTITY: Quantity must be a whole number from 1 to ${MAX_REDEMPTION_QUANTITY}`
+    );
+  }
+}
+
 export async function getStudentBalance(studentId: string): Promise<number> {
   const result = await prisma.pointLedger.aggregate({
     _sum: { amount: true },
@@ -63,11 +73,11 @@ export async function awardPoints(params: {
   studentId: string;
   amount: number;
   category: AwardCategory;
+  activityId: string;
   note?: string;
-  activityId?: string | null;
   idempotencyKey?: string | null;
 }) {
-  const { teacherId, studentId, amount, category, note, activityId, idempotencyKey } = params;
+  const { teacherId, studentId, amount, category, activityId, note, idempotencyKey } = params;
 
   if (!Number.isInteger(amount) || amount <= 0) {
     throw new Error('INVALID_AMOUNT: Award amount must be a positive integer');
@@ -75,11 +85,15 @@ export async function awardPoints(params: {
 
   assertAwardCategory(category);
 
+  if (!activityId) {
+    throw new Error('ACTIVITY_REQUIRED: Every award must reference a recorded activity');
+  }
+
   if (note && note.trim().length > 500) {
     throw new Error('INVALID_NOTE: The note cannot exceed 500 characters');
   }
 
-  const requestHash = JSON.stringify({ teacherId, studentId, amount, category, note, activityId });
+  const requestHash = JSON.stringify({ teacherId, studentId, amount, category, activityId, note });
 
   return runWithIdempotency('awardPoints', idempotencyKey, teacherId, requestHash, async () => {
     const policy = await getActivePolicy();
@@ -105,7 +119,9 @@ export async function awardPoints(params: {
       }
 
       if (teacher.teacherStatus !== 'APPROVED') {
-        throw new Error('TEACHER_NOT_APPROVED: Teacher must be approved by an administrator to award points');
+        throw new Error(
+          'TEACHER_NOT_APPROVED: Teacher must be approved by an administrator to award points'
+        );
       }
 
       const student = await tx.user.findUnique({
@@ -122,14 +138,36 @@ export async function awardPoints(params: {
 
       const teacherClassIds = teacher.taughtClasses.map((classroom) => classroom.id);
       if (!student.classroomId || !teacherClassIds.includes(student.classroomId)) {
-        throw new Error('STUDENT_NOT_IN_TEACHER_CLASS: Teachers can only award points to students in their own classes');
+        throw new Error(
+          'STUDENT_NOT_IN_TEACHER_CLASS: Teachers can only award points to students in their own classes'
+        );
       }
 
-      if (activityId) {
-        const activity = await tx.activity.findUnique({ where: { id: activityId } });
-        if (!activity) {
-          throw new Error('ACTIVITY_NOT_FOUND: The referenced activity does not exist');
-        }
+      const activity = await tx.activity.findUnique({ where: { id: activityId } });
+      if (!activity) {
+        throw new Error('ACTIVITY_NOT_FOUND: The referenced activity does not exist');
+      }
+
+      // BR-08: the activity must be assigned to the student's class. Legacy
+      // activities without a class are accepted only when the awarding teacher
+      // created them.
+      if (activity.classroomId && activity.classroomId !== student.classroomId) {
+        throw new Error(
+          'ACTIVITY_NOT_IN_TEACHER_CLASS: The activity is not assigned to this student\'s class'
+        );
+      }
+      if (!activity.classroomId && activity.createdById !== teacherId) {
+        throw new Error('ACTIVITY_NOT_ASSIGNED: The activity is not assigned to this teacher');
+      }
+
+      const duplicate = await tx.pointLedger.findFirst({
+        where: { activityId, studentId, type: 'AWARD' },
+        select: { id: true },
+      });
+      if (duplicate) {
+        throw new Error(
+          'DUPLICATE_ACTIVITY_AWARD: This student has already received an award for this activity'
+        );
       }
 
       const { start, end } = getManilaDayRange();
@@ -169,27 +207,46 @@ export async function awardPoints(params: {
         );
       }
 
+      // BR-06/BR-07: consuming the monthly allocation is mandatory and records
+      // gross issued points. Reversals never restore this quota.
       await consumeMonthlyAllocation(tx, teacherId, getManilaPeriod(), amount);
 
-      const entry = await tx.pointLedger.create({
-        data: {
-          studentId,
-          amount,
-          type: 'AWARD',
-          category,
-          note: note?.trim() || null,
-          awardedById: teacherId,
-          policyVersionId: policy.id,
-          activityId: activityId ?? null,
-        },
-      });
+      let entry;
+      try {
+        entry = await tx.pointLedger.create({
+          data: {
+            studentId,
+            amount,
+            type: 'AWARD',
+            category,
+            note: note?.trim() || null,
+            awardedById: teacherId,
+            policyVersionId: policy.id,
+            activityId,
+            awardKey: `${activityId}:${studentId}`,
+          },
+        });
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          throw new Error(
+            'DUPLICATE_ACTIVITY_AWARD: This student has already received an award for this activity'
+          );
+        }
+        throw error;
+      }
 
       await logAudit(tx, {
         actorId: teacherId,
         action: 'AWARD_CREATED',
         entityType: 'PointLedger',
         entityId: entry.id,
-        details: { studentId, amount, category, activityId: activityId ?? null, policyVersion: policy.version },
+        details: {
+          studentId,
+          amount,
+          category,
+          activityId,
+          policyVersion: policy.version,
+        },
       });
 
       return entry;
@@ -197,10 +254,26 @@ export async function awardPoints(params: {
   });
 }
 
-export async function redeemReward(params: { studentId: string; rewardId: string; activityId?: string | null; idempotencyKey?: string | null }) {
+export async function redeemReward(params: {
+  studentId: string;
+  rewardId: string;
+  quantity?: number;
+  quotedCost?: number;
+  activityId?: string | null;
+  idempotencyKey?: string | null;
+}) {
   const { studentId, rewardId, activityId, idempotencyKey } = params;
+  const quantity = params.quantity ?? 1;
 
-  const requestHash = JSON.stringify({ studentId, rewardId, activityId });
+  assertQuantity(quantity);
+
+  const requestHash = JSON.stringify({
+    studentId,
+    rewardId,
+    quantity,
+    quotedCost: params.quotedCost ?? null,
+    activityId,
+  });
 
   return runWithIdempotency('redeemReward', idempotencyKey, studentId, requestHash, async () => {
     const policy = await getActivePolicy();
@@ -220,8 +293,18 @@ export async function redeemReward(params: { studentId: string; rewardId: string
         throw new Error('REWARD_NOT_FOUND: The requested reward does not exist or is inactive');
       }
 
-      if (reward.stock < 1) {
-        throw new Error('OUT_OF_STOCK: This item is currently out of stock');
+      // BR-11: the server rechecks the current catalogue price. A stale quote
+      // must be refreshed and confirmed before points can be deducted.
+      if (params.quotedCost !== undefined && params.quotedCost !== reward.pointCost) {
+        throw new Error(
+          `PRICE_CHANGED: The catalogue price changed from ${params.quotedCost} to ${reward.pointCost} points. Refresh and confirm the new price.`
+        );
+      }
+
+      if (reward.stock < quantity) {
+        throw new Error(
+          `OUT_OF_STOCK: Only ${reward.stock} unit${reward.stock === 1 ? '' : 's'} remain`
+        );
       }
 
       if (activityId) {
@@ -236,29 +319,33 @@ export async function redeemReward(params: { studentId: string; rewardId: string
         where: { studentId },
       });
       const currentBalance = sumResult._sum.amount ?? 0;
+      const totalCost = reward.pointCost * quantity;
 
-      if (currentBalance < reward.pointCost) {
+      if (currentBalance < totalCost) {
         throw new Error(
-          `INSUFFICIENT_BALANCE: You need ${reward.pointCost} points but currently have ${currentBalance} points`
+          `INSUFFICIENT_BALANCE: You need ${totalCost} points but currently have ${currentBalance} points`
         );
       }
 
       const stockUpdate = await tx.reward.updateMany({
-        where: { id: rewardId, active: true, stock: { gte: 1 } },
-        data: { stock: { decrement: 1 } },
+        where: { id: rewardId, active: true, stock: { gte: quantity } },
+        data: { stock: { decrement: quantity } },
       });
 
       if (stockUpdate.count !== 1) {
-        throw new Error('OUT_OF_STOCK: This item is currently out of stock');
+        throw new Error('OUT_OF_STOCK: This item does not have enough stock');
       }
 
-      const expiresAt = new Date(Date.now() + policy.collectionWindowHours * 60 * 60 * 1000);
+      const expiresAt = new Date(
+        Date.now() + policy.collectionWindowHours * 60 * 60 * 1000
+      );
 
       const redemption = await tx.redemption.create({
         data: {
           studentId,
           rewardId,
-          pointCost: reward.pointCost,
+          pointCost: totalCost,
+          quantity,
           status: 'REQUESTED',
           expiresAt,
           policyVersionId: policy.id,
@@ -269,10 +356,10 @@ export async function redeemReward(params: { studentId: string; rewardId: string
       await tx.pointLedger.create({
         data: {
           studentId,
-          amount: -reward.pointCost,
+          amount: -totalCost,
           type: 'REDEMPTION',
           redemptionId: redemption.id,
-          note: `Redeemed ${reward.name}`,
+          note: `Redeemed ${quantity} x ${reward.name}`,
           policyVersionId: policy.id,
           activityId: activityId ?? null,
         },
@@ -283,7 +370,15 @@ export async function redeemReward(params: { studentId: string; rewardId: string
         action: 'REDEMPTION_REQUESTED',
         entityType: 'Redemption',
         entityId: redemption.id,
-        details: { rewardId, pointCost: reward.pointCost, expiresAt: expiresAt.toISOString(), activityId: activityId ?? null, policyVersion: policy.version },
+        details: {
+          rewardId,
+          quantity,
+          unitCost: reward.pointCost,
+          totalCost,
+          expiresAt: expiresAt.toISOString(),
+          activityId: activityId ?? null,
+          policyVersion: policy.version,
+        },
       });
 
       return redemption;
@@ -297,6 +392,7 @@ interface CancelableRedemption {
   rewardId: string;
   rewardName: string;
   pointCost: number;
+  quantity: number;
   status: string;
 }
 
@@ -345,12 +441,15 @@ async function cancelRedemptionInTransaction(
   });
 
   if (updated.count !== 1) {
-    throw new Error('REDEMPTION_STATE_CHANGED: This redemption was already updated. Refresh the page.');
+    throw new Error(
+      'REDEMPTION_STATE_CHANGED: This redemption was already updated. Refresh the page.'
+    );
   }
 
+  // BR-14: release the whole reservation and post exactly one linked refund.
   await tx.reward.update({
     where: { id: redemption.rewardId },
-    data: { stock: { increment: 1 } },
+    data: { stock: { increment: redemption.quantity } },
   });
 
   await tx.pointLedger.create({
@@ -373,6 +472,7 @@ async function cancelRedemptionInTransaction(
     entityId: redemption.id,
     details: {
       refund: redemption.pointCost,
+      quantity: redemption.quantity,
       rewardId: redemption.rewardId,
       reason: options.reason ?? null,
     },
@@ -417,6 +517,7 @@ export async function cancelRedemption(
             rewardId: redemption.rewardId,
             rewardName: redemption.reward.name,
             pointCost: redemption.pointCost,
+            quantity: redemption.quantity,
             status: redemption.status,
           },
           options
@@ -460,10 +561,16 @@ export async function expireOverdueRedemptions(): Promise<number> {
 export async function updateRedemptionStatus(
   redemptionId: string,
   newStatus: RedemptionStatus,
-  options: { actorId?: string | null; reason?: string } = {}
+  options: { actorId?: string | null; actorRole?: Role; reason?: string } = {}
 ) {
   if (!isRedemptionStatus(newStatus)) {
     throw new Error('INVALID_STATUS: Unknown redemption status');
+  }
+
+  // BR-13: only administrators may mark Ready or Collected. The service checks
+  // this again even when the caller is a server action.
+  if (options.actorRole && options.actorRole !== 'ADMIN') {
+    throw new Error('FORBIDDEN_COLLECTION: Only an administrator can release or confirm a collection');
   }
 
   if (newStatus === 'CANCELLED' || newStatus === 'EXPIRED') {
@@ -535,7 +642,9 @@ export async function updateRedemptionStatus(
     });
 
     if (updated.count !== 1) {
-      throw new Error('REDEMPTION_STATE_CHANGED: This redemption was already updated. Refresh the page.');
+      throw new Error(
+        'REDEMPTION_STATE_CHANGED: This redemption was already updated. Refresh the page.'
+      );
     }
 
     await logAudit(tx, {
@@ -543,11 +652,136 @@ export async function updateRedemptionStatus(
       action: newStatus === 'READY' ? 'REDEMPTION_READY' : 'REDEMPTION_COLLECTED',
       entityType: 'Redemption',
       entityId: redemption.id,
-      details: { previousStatus: currentStatus, newStatus },
+      details: { previousStatus: currentStatus, newStatus, quantity: redemption.quantity },
     });
 
     return tx.redemption.findUniqueOrThrow({ where: { id: redemption.id } });
   });
+}
+
+/**
+ * BR-15: corrections are linked negative ledger entries. The original award is
+ * never edited or deleted, and the monthly quota is not restored. If the
+ * student no longer has enough points, the reversal is blocked and an open
+ * dispute is created for administrator review.
+ */
+export async function reverseAward(params: {
+  awardId: string;
+  actorId: string;
+  actorRole: Role;
+  reason: string;
+}) {
+  const { awardId, actorId, actorRole, reason } = params;
+
+  if (actorRole !== 'ADMIN') {
+    throw new Error('FORBIDDEN_REVERSAL: Only an administrator can reverse an award');
+  }
+
+  if (!reason || reason.trim().length < 5) {
+    throw new Error('INVALID_REASON: Please provide a reason of at least 5 characters');
+  }
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    const award = await tx.pointLedger.findUnique({
+      where: { id: awardId },
+      include: { reversedBy: true },
+    });
+
+    if (!award || award.type !== 'AWARD') {
+      throw new Error('AWARD_NOT_FOUND: The referenced award does not exist');
+    }
+
+    if (award.reversedBy) {
+      throw new Error('AWARD_ALREADY_REVERSED: This award already has a linked reversal');
+    }
+
+    const balanceResult = await tx.pointLedger.aggregate({
+      _sum: { amount: true },
+      where: { studentId: award.studentId },
+    });
+    const balance = balanceResult._sum.amount ?? 0;
+
+    // Return a marker instead of throwing so the dispute write is not rolled
+    // back with this transaction. The dispute is created below, in its own
+    // committed transaction, before the caller receives the error.
+    if (balance < award.amount) {
+      return {
+        blocked: true as const,
+        balance,
+        awardId: award.id,
+        studentId: award.studentId,
+        awardAmount: award.amount,
+        activityId: award.activityId,
+      };
+    }
+
+    const reversal = await tx.pointLedger.create({
+      data: {
+        studentId: award.studentId,
+        amount: -award.amount,
+        type: 'REVERSAL',
+        category: award.category,
+        note: `Reversal of award ${award.id}: ${reason.trim()}`,
+        awardedById: actorId,
+        policyVersionId: award.policyVersionId,
+        activityId: award.activityId,
+        reversalOfId: award.id,
+      },
+    });
+
+    await logAudit(tx, {
+      actorId,
+      action: 'AWARD_REVERSED',
+      entityType: 'PointLedger',
+      entityId: reversal.id,
+      details: {
+        originalAwardId: award.id,
+        studentId: award.studentId,
+        amount: award.amount,
+        reason: reason.trim(),
+      },
+    });
+
+    return { blocked: false as const, reversal };
+  });
+
+  if (outcome.blocked) {
+    await prisma.$transaction(async (tx) => {
+      const existingDispute = await tx.dispute.findFirst({
+        where: { targetType: 'AWARD', targetId: outcome.awardId, status: 'OPEN' },
+      });
+
+      if (!existingDispute) {
+        await tx.dispute.create({
+          data: {
+            studentId: outcome.studentId,
+            targetType: 'AWARD',
+            targetId: outcome.awardId,
+            reason: `Automatic review: reversal blocked because the available balance (${outcome.balance}) is below the ${outcome.awardAmount}-point award. ${reason.trim()}`,
+            activityId: outcome.activityId,
+          },
+        });
+      }
+
+      await logAudit(tx, {
+        actorId,
+        action: 'AWARD_REVERSAL_BLOCKED',
+        entityType: 'PointLedger',
+        entityId: outcome.awardId,
+        details: {
+          balance: outcome.balance,
+          awardAmount: outcome.awardAmount,
+          reason: reason.trim(),
+        },
+      });
+    });
+
+    throw new Error(
+      'REVERSAL_BLOCKED: The student no longer has enough available points. An open dispute was created for review.'
+    );
+  }
+
+  return outcome.reversal;
 }
 
 export async function getStudentData(params: {
@@ -569,11 +803,15 @@ export async function getStudentData(params: {
         orderBy: { createdAt: 'desc' },
         include: {
           awardedBy: { select: { id: true, name: true } },
+          activity: { select: { id: true, title: true } },
         },
       },
       redemptions: {
         orderBy: { createdAt: 'desc' },
         include: { reward: true },
+      },
+      studentDisputes: {
+        orderBy: { createdAt: 'desc' },
       },
     },
   });
@@ -617,5 +855,6 @@ export async function getStudentData(params: {
     ledger: student.ledgerEntries,
     redemptions: student.redemptions,
     rewards,
+    disputes: student.studentDisputes,
   };
 }

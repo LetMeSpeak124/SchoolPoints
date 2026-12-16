@@ -12,14 +12,15 @@ export async function allocateMonthlyPointsAction(formData: FormData) {
     const period = ((formData.get('period') as string) || getManilaPeriod()).trim();
     const allocatedPoints = Number(formData.get('allocatedPoints'));
 
-    if (!/^\\d{4}-\\d{2}$/.test(period)) {
+    if (!/^\d{4}-\d{2}$/.test(period)) {
       return { error: 'Period must use YYYY-MM format' };
     }
     if (!Number.isInteger(allocatedPoints) || allocatedPoints < 0) {
       return { error: 'Allocated points must be a non-negative integer' };
     }
 
-    // Teachers can only allocate for themselves; admins may allocate for any teacher.
+    // Teachers can allocate for themselves in the demo; administrators may
+    // allocate for any teacher. Both paths are audited.
     let teacherId: string | null = null;
     if (session.role === 'TEACHER') {
       teacherId = session.userId;
